@@ -17,7 +17,7 @@ async function unzip(file){const a=new Uint8Array(await file.arrayBuffer()),dv=n
 const xml=s=>{let d=new DOMParser().parseFromString(s,'application/xml');if(d.querySelector('parsererror'))throw Error('Chybná XML data.');return d};const elements=(node,tag)=>Array.from(node.getElementsByTagNameNS('*',tag));const first=(node,tag)=>elements(node,tag)[0];
 function excelDate(v){if(/^\d{4}-\d\d-\d\d/.test(v))return v.slice(0,10);if(/^\d+(\.\d+)?$/.test(v)){let d=new Date(Date.UTC(1899,11,30)+Math.floor(Number(v))*86400000);return d.toISOString().slice(0,10)}return null}
 async function importXlsx(file){if(file.size>30e6)throw Error('Soubor je příliš velký (max. 30 MB).');let files=await unzip(file);if(!files['xl/workbook.xml'])throw Error('V souboru chybí seznam listů.');let wb=xml(await files['xl/workbook.xml']);let rel=files['xl/_rels/workbook.xml.rels']?xml(await files['xl/_rels/workbook.xml.rels']):null;let relmap={};if(rel)for(let r of elements(rel,'Relationship'))relmap[r.getAttribute('Id')]=r.getAttribute('Target');let shared=[];if(files['xl/sharedStrings.xml']){let d=xml(await files['xl/sharedStrings.xml']);shared=elements(d,'si').map(si=>elements(si,'t').map(t=>t.textContent).join(''))}let output=[];let sheets=elements(wb,'sheet');for(let idx=0;idx<sheets.length;idx++){let sh=sheets[idx],name=sh.getAttribute('name'),match=name.match(/^(leden|únor|brezen|březen|duben|květen|kveten|červen|cerven|červenec|cervenec|srpen|září|zari|říjen|rijen|listopad|prosinec)_(20\d\d)$/i);if(!match)continue;let months=['leden','únor','březen','duben','květen','červen','červenec','srpen','září','říjen','listopad','prosinec'];let normalized=match[1].toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');let month=months.findIndex(x=>x.normalize('NFD').replace(/[\u0300-\u036f]/g,'')===normalized)+1;if(!month)continue;let rid=sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships','id');let target=relmap[rid]||`worksheets/sheet${idx+1}.xml`;let path=target.startsWith('/')?target.slice(1):target.startsWith('xl/')?target:'xl/'+target.replace(/^\.\//,'');if(!files[path])continue;let doc=xml(await files[path]);let isJan27=name==='Leden_2027',dateCol=isJan27?'B':'A',whoCol=isJan27?'E':'D',shiftCol=isJan27?'F':'E',hoCol=isJan27?'H':'G',noteCol=isJan27?'I':'H';let day='';for(let row of elements(doc,'row')){let cells={};for(let c of elements(row,'c')){let col=(c.getAttribute('r')||'').match(/^[A-Z]+/);if(!col)continue;let v=first(c,'v'),is=first(c,'is'),val=v?v.textContent:is?elements(is,'t').map(t=>t.textContent).join(''):'';if(c.getAttribute('t')==='s')val=shared[Number(val)]||'';cells[col[0]]=val}let raw=cells[dateCol]||'';let parsed=excelDate(raw);if(parsed&&parsed.slice(0,7)===`${match[2]}-${String(month).padStart(2,'0')}`)day=parsed;else{let m=raw.match(/^(\d{1,2})\.(\d{1,2})\.$/);if(m&&Number(m[2])===month)day=`${match[2]}-${String(month).padStart(2,'0')}-${m[1].padStart(2,'0')}`}let who=(cells[whoCol]||'').trim();if(who&&who.toLowerCase()!=='kdo'&&day&&(/^[\p{L}][\p{L} .-]{1,40}$/u.test(who)))output.push({date:day,name:who,shift:cells[shiftCol]||'',ho:cells[hoCol]||'',note:cells[noteCol]||''})}}if(!output.length)throw Error('Nenašel jsem žádné směny v měsíčních listech.');return output}
-$('upload').addEventListener('change',async e=>{let f=e.target.files[0];if(!f)return;$('message').textContent='Načítám Excel…';try{let imported=await importXlsx(f);records=imported;people();selected=records.some(r=>r.date===selected)?selected:records[0].date;$('source').textContent='📄 Data: '+f.name;$('message').textContent=`Načteno ${records.length} záznamů.`;render()}catch(err){$('message').textContent='Chyba: '+err.message}e.target.value=''});
+$('upload').addEventListener('change',async e=>{let f=e.target.files[0];if(!f)return;$('message').textContent='Načítám a ukládám Excel…';try{await saveUploadedSchedule(f)}catch(err){$('message').textContent='Chyba: '+err.message}e.target.value=''});
 
 // Rozsireni zobrazeni o mesicni kalendar.
 const renderBase=render;
@@ -30,3 +30,49 @@ $('monthBtn').onclick=()=>{view='month';setTabs();render()};
 $('dayBtn').onclick=()=>{view='day';setTabs();render()};$('weekBtn').onclick=()=>{view='week';setTabs();render()};
 function changePeriod(n){if(view==='month'){let d=dt(selected),originalDay=d.getDate();d.setDate(1);d.setMonth(d.getMonth()+n);let last=new Date(d.getFullYear(),d.getMonth()+1,0).getDate();d.setDate(Math.min(originalDay,last));selected=iso(d)}else{let d=dt(selected);d.setDate(d.getDate()+n*(view==='week'?7:1));selected=iso(d)}render()}
 $('prev').onclick=()=>changePeriod(-1);$('next').onclick=()=>changePeriod(1);
+
+const SUPABASE_URL='https://zppqorgbronslvzrbatt.supabase.co';
+const SUPABASE_ANON_KEY='sb_publishable_94hJlXud2vHJfrUw3EVGsA_RuQcGNoV';
+const SCHEDULE_BUCKET='schedule';
+const SCHEDULE_PATH='latest.xlsx';
+let supabaseClient;
+let supabaseSdkPromise;
+function getSupabaseClient(){
+	if(!SUPABASE_URL.startsWith('https://')||SUPABASE_ANON_KEY==='YOUR_SUPABASE_ANON_KEY')throw Error('Doplň SUPABASE_URL a SUPABASE_ANON_KEY v script.js.');
+	if(supabaseClient)return Promise.resolve(supabaseClient);
+	if(!supabaseSdkPromise)supabaseSdkPromise=new Promise((resolve,reject)=>{let script=document.createElement('script');script.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';script.onload=()=>resolve();script.onerror=()=>reject(Error('Nepodařilo se načíst Supabase klienta.'));document.head.appendChild(script)});
+	return supabaseSdkPromise.then(()=>supabaseClient=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY));
+}
+function applySharedSchedule(imported,fileName,updatedAt){
+	if(!imported.length)throw Error('V Excelu nebyly nalezeny žádné záznamy rozvrhu.');
+	records=imported;people();selected=records.some(r=>r.date===selected)?selected:records[0].date;
+	$('source').textContent='Data: '+fileName+ (updatedAt?' · aktualizováno '+new Date(updatedAt).toLocaleString('cs-CZ'): '');
+	$('message').textContent=`Načteno ${records.length} záznamů.`;render();
+}
+async function loadSharedSchedule(client){
+	const {data:metadata,error:metadataError}=await client.from('schedule_uploads').select('file_name,updated_at').eq('id',true).maybeSingle();
+	if(metadataError)throw metadataError;
+	if(!metadata)return;
+	const {data:file,error:fileError}=await client.storage.from(SCHEDULE_BUCKET).download(SCHEDULE_PATH);
+	if(fileError)throw fileError;
+	applySharedSchedule(await importXlsx(file),metadata.file_name,metadata.updated_at);
+}
+async function saveUploadedSchedule(file){
+	const imported=await importXlsx(file);
+	if(!imported.length)throw Error('V Excelu nebyly nalezeny žádné záznamy rozvrhu.');
+	const client=await getSupabaseClient();
+	const {error:uploadError}=await client.storage.from(SCHEDULE_BUCKET).upload(SCHEDULE_PATH,file,{upsert:true,cacheControl:'0',contentType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+	if(uploadError)throw uploadError;
+	const {error:metadataError}=await client.from('schedule_uploads').upsert({id:true,file_name:file.name,updated_at:new Date().toISOString()});
+	if(metadataError)throw metadataError;
+	applySharedSchedule(imported,file.name,new Date().toISOString());
+}
+async function initializeSharedSchedule(){
+	if(!SUPABASE_URL.startsWith('https://')||SUPABASE_ANON_KEY==='YOUR_SUPABASE_ANON_KEY')return;
+	try{
+		const client=await getSupabaseClient();
+		await loadSharedSchedule(client);
+		client.channel('schedule-upload-changes').on('postgres_changes',{event:'*',schema:'public',table:'schedule_uploads'},()=>loadSharedSchedule(client).catch(error=>{$('message').textContent='Chyba aktualizace: '+error.message})).subscribe();
+	}catch(error){$('message').textContent='Sdílený rozvrh se nepodařilo načíst: '+error.message}
+}
+initializeSharedSchedule();
